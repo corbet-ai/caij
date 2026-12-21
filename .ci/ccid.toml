@@ -25,3 +25,10 @@ runs_on = "linux"
 checks = ["fmt", "clippy", "test"]
 workflow = "ci"
 command = ["ccid:run-declared-checks"]
+
+[checks.caij-release-build]
+kind = "commands"
+commands = [["bash", ".ci/caij-release-build.sh"]]
+cache = false
+
+[publish]
