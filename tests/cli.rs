@@ -399,3 +399,65 @@ fn concurrent_transition_start_exactly_one_wins() {
     assert_eq!(shown_val["state"], "landed");
     assert_eq!(shown_val["attempts"], 8);
 }
+
+#[test]
+fn bind_after_submit_records_order_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("jobs.jsonl");
+
+    let sub = run_caij(&journal, &["submit", "--id", "job-1", "--kind", "generate"]);
+    assert_eq!(sub.status.code(), Some(0), "stderr: {}", stderr_str(&sub));
+
+    let bound = run_caij(&journal, &["bind", "job-1", "order-42"]);
+    assert_eq!(
+        bound.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&bound)
+    );
+    assert_eq!(stdout_str(&bound).trim(), "bound job-1 order=order-42");
+
+    let shown = run_caij(&journal, &["show", "job-1"]);
+    assert_eq!(shown.status.code(), Some(0));
+    assert!(stdout_str(&shown).contains("order_id=order-42"));
+
+    let sub2 = run_caij(&journal, &["submit", "--id", "job-2", "--kind", "generate"]);
+    assert_eq!(sub2.status.code(), Some(0));
+
+    let bound_json = run_caij(&journal, &["bind", "job-2", "order-99", "--json"]);
+    assert_eq!(
+        bound_json.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr_str(&bound_json)
+    );
+    let val: Value = serde_json::from_str(stdout_str(&bound_json).trim()).unwrap();
+    assert!(val.is_object());
+    assert_eq!(val["job_id"], "job-2");
+    assert_eq!(val["order_id"], "order-99");
+    assert_eq!(val["state"], "queued");
+    assert_eq!(val["attempts"], 0);
+}
+
+#[test]
+fn bind_unknown_and_terminal_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("jobs.jsonl");
+
+    let missing = run_caij(&journal, &["bind", "job-missing", "order-1"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr_str(&missing).contains("unknown job job-missing"));
+
+    let sub = run_caij(&journal, &["submit", "--id", "job-1", "--kind", "generate"]);
+    assert_eq!(sub.status.code(), Some(0));
+    let land = run_caij(&journal, &["transition", "job-1", "land"]);
+    assert_eq!(land.status.code(), Some(0));
+
+    let terminal = run_caij(&journal, &["bind", "job-1", "order-99"]);
+    assert_eq!(terminal.status.code(), Some(1));
+    assert!(stderr_str(&terminal).contains("terminal"));
+
+    let shown = run_caij(&journal, &["show", "job-1"]);
+    assert_eq!(shown.status.code(), Some(0));
+    assert!(stdout_str(&shown).contains("order_id=job-1"));
+}

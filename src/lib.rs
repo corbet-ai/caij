@@ -403,6 +403,29 @@ pub fn transition_guarded(
     })
 }
 
+/// Bind `order_id` onto job `job_id` and append the updated snapshot, all
+/// under one journal lock acquisition (fsynced before release).
+///
+/// Allowed only while the job is `queued` or `running` ([`Job::bind_order`]
+/// refuses in terminal states). Bails `unknown job <id>` when absent.
+///
+/// Unlike [`submit_guarded`], this appends a snapshot even when `order_id`
+/// already equals the job's current `order_id` so callers can rely on the
+/// persisted round-trip returning the bound job.
+pub fn bind_guarded(path: &Path, job_id: &str, order_id: &str) -> Result<Job> {
+    check_id("job_id", job_id)?;
+    with_journal_lock(path, || {
+        let mut job = load(path)?
+            .into_iter()
+            .find(|existing| existing.job_id == job_id)
+            .with_context(|| format!("unknown job {job_id}"))?;
+        job.bind_order(order_id)?;
+        job.validate()?;
+        append_locked(path, &job)?;
+        Ok(job)
+    })
+}
+
 /// Load every job from `path`, folding snapshots by job id (last line wins).
 ///
 /// Every line is validated; a malformed line errors with `path:line` context.
@@ -734,5 +757,51 @@ mod tests {
         );
         assert_eq!(updated.state, JobState::Running);
         assert_eq!(updated.attempts, 1);
+    }
+
+    #[test]
+    fn bind_guarded_persists_and_refuses_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.jsonl");
+        let job = sample("job-1", 100);
+        submit_guarded(&path, &job).unwrap();
+
+        let bound = bind_guarded(&path, "job-1", "order-42").unwrap();
+        assert_eq!(bound.order_id, "order-42");
+
+        let loaded = load_one(&path, "job-1").unwrap().unwrap();
+        assert_eq!(loaded.order_id, "order-42");
+        assert_eq!(loaded.state, JobState::Queued);
+        assert_eq!(loaded.attempts, 0);
+        assert_eq!(loaded.submitted_at, 100);
+        assert_eq!(loaded.updated_at, None);
+
+        let lines_after_bind = std::fs::read_to_string(&path).unwrap().lines().count();
+        assert_eq!(lines_after_bind, 2);
+
+        let unknown = bind_guarded(&path, "job-missing", "order-1").unwrap_err();
+        assert!(unknown.to_string().contains("unknown job"), "{unknown}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().lines().count(),
+            lines_after_bind
+        );
+
+        transition_guarded(&path, "job-1", |j| j.land(120)).unwrap();
+        let lines_after_land = std::fs::read_to_string(&path).unwrap().lines().count();
+        assert_eq!(lines_after_land, 3);
+
+        let terminal_err = bind_guarded(&path, "job-1", "order-99").unwrap_err();
+        assert!(
+            terminal_err.to_string().contains("terminal"),
+            "{terminal_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().lines().count(),
+            lines_after_land
+        );
+        assert_eq!(
+            load_one(&path, "job-1").unwrap().unwrap().order_id,
+            "order-42"
+        );
     }
 }

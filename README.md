@@ -34,7 +34,10 @@ caij --journal jobs.jsonl submit --kind generate --tier standard --id job-1
 caij --journal jobs.jsonl list --state queued
 caij --journal jobs.jsonl show job-1
 caij --journal jobs.jsonl transition job-1 start
+caij --journal jobs.jsonl bind job-1 order-42
 ```
+
+Binding an order id with `bind` is allowed only while a job is `queued` or `running`; submitting still runs nothing.
 
 | Exit code | Meaning |
 | --- | --- |

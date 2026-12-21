@@ -113,6 +113,16 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Bind an order id onto an already-submitted job.
+    Bind {
+        /// Job id to bind.
+        job_id: String,
+        /// Order id to record (`cai run` order id when known).
+        order_id: String,
+        /// Print the bound job as a single JSON object.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
@@ -242,6 +252,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 println!("{}", serde_json::to_string(&job)?);
             } else {
                 println!("transitioned {} -> {}", job.job_id, job.state.as_str());
+            }
+        }
+        Cmd::Bind {
+            job_id,
+            order_id,
+            json,
+        } => {
+            let job = caij::bind_guarded(&cli.journal, &job_id, &order_id)?;
+            if json {
+                println!("{}", serde_json::to_string(&job)?);
+            } else {
+                println!("bound {} order={}", job.job_id, job.order_id);
             }
         }
     }
