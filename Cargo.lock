@@ -85,7 +85,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "cfrgl"
 version = "0.5.5"
-source = "git+https://git.corbet.ch/corbet-forge/cidl.git?branch=main#d8d8de541536d9978a21a5d2312a45550c145e25"
+source = "git+https://git.corbet.ch/corbet-forge/cidl.git?branch=main#ab8fde2d13b9ab5e2f8d88c20c5f439546abe667"
 dependencies = [
  "serde_json",
 ]
