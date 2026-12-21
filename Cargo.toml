@@ -11,8 +11,13 @@ publish = false
 name = "caij"
 path = "src/lib.rs"
 
+[[bin]]
+name = "caij"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 

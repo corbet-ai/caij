@@ -268,6 +268,14 @@ fn check_opaque(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Current Unix epoch time in seconds.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Lock file serializing concurrent journal appends (writers never interleave a line).
 fn journal_lock_path(path: &Path) -> std::path::PathBuf {
     let mut name = path
@@ -383,6 +391,11 @@ mod tests {
 
     fn sample(job_id: &str, now_secs: u64) -> Job {
         Job::new(job_id, "generate", "free", "local", "", "", now_secs).unwrap()
+    }
+
+    #[test]
+    fn now_secs_is_positive() {
+        assert!(now_secs() > 0);
     }
 
     #[test]

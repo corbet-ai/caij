@@ -17,7 +17,26 @@ never writes usage lines; it only records the job above those steps.
 
 The library provides `submit`, `transition`, and `load` / `load_one` over an
 append-only JSONL journal (one full job snapshot per line, folded by job id,
-last line wins). A CLI arrives in a later slice.
+last line wins).
+
+## CLI
+
+The `caij` binary exposes four subcommands over `--journal <PATH>` (default
+`jobs.jsonl`). Submitting a job runs nothing; execution belongs to `cai run`,
+via the root crate once it depends on `caij`.
+
+```sh
+caij --journal jobs.jsonl submit --kind generate --tier standard --id job-1
+caij --journal jobs.jsonl list --state queued
+caij --journal jobs.jsonl show job-1
+caij --journal jobs.jsonl transition job-1 start
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | Operational failure (validation, IO, duplicate/unknown job, illegal transition) |
+| `2` | CLI usage error |
 
 ## Licence
 
