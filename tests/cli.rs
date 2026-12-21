@@ -288,3 +288,114 @@ fn submit_bind_order_and_invalid_bind() {
     assert_eq!(shown.status.code(), Some(0));
     assert!(stdout_str(&shown).contains("order_id=ord-42"));
 }
+
+/// Spawn `n` copies of `args` at once against one journal; return all outputs.
+fn run_concurrently(journal: &Path, args: &[&str], n: usize) -> Vec<Output> {
+    let mut handles = Vec::new();
+    for _ in 0..n {
+        let journal = journal.to_path_buf();
+        let owned: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        handles.push(std::thread::spawn(move || {
+            Command::new(BIN)
+                .arg("--journal")
+                .arg(&journal)
+                .args(&owned)
+                .output()
+                .unwrap()
+        }));
+    }
+    handles.into_iter().map(|h| h.join().unwrap()).collect()
+}
+
+#[test]
+fn concurrent_duplicate_submit_exactly_one_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("jobs.jsonl");
+
+    let outputs = run_concurrently(
+        &journal,
+        &["submit", "--id", "race-1", "--kind", "generate"],
+        8,
+    );
+    let wins = outputs
+        .iter()
+        .filter(|o| o.status.code() == Some(0))
+        .count();
+    let losses: Vec<&Output> = outputs
+        .iter()
+        .filter(|o| o.status.code() == Some(1))
+        .collect();
+    assert_eq!(wins, 1, "outputs: {outputs:?}");
+    assert_eq!(losses.len(), 7);
+    for loss in losses {
+        assert!(
+            stderr_str(loss).contains("already exists"),
+            "stderr: {}",
+            stderr_str(loss)
+        );
+    }
+
+    let contents = std::fs::read_to_string(&journal).unwrap();
+    assert_eq!(contents.lines().count(), 1);
+    let shown = run_caij(&journal, &["show", "race-1"]);
+    assert_eq!(shown.status.code(), Some(0));
+    let shown_out = stdout_str(&shown);
+    assert!(shown_out.contains("state=queued"), "{shown_out}");
+}
+
+#[test]
+fn concurrent_transition_start_exactly_one_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("jobs.jsonl");
+
+    let sub = run_caij(
+        &journal,
+        &["submit", "--id", "race-t", "--kind", "generate"],
+    );
+    assert_eq!(sub.status.code(), Some(0), "stderr: {}", stderr_str(&sub));
+
+    // `start` on a running job is a defined retry (`Running -> Running`,
+    // attempts+1 — see `lifecycle_transitions_and_terminal_rejection`), so
+    // racing starts must serialize: every increment lands, none is lost, and
+    // the folded job is running with attempts == 8. A lost update (two
+    // processes reading the same snapshot) would fold to fewer attempts.
+    let outputs = run_concurrently(&journal, &["transition", "race-t", "start"], 8);
+    let wins = outputs
+        .iter()
+        .filter(|o| o.status.code() == Some(0))
+        .count();
+    assert_eq!(wins, 8, "outputs: {outputs:?}");
+
+    let shown = run_caij(&journal, &["show", "race-t", "--json"]);
+    assert_eq!(shown.status.code(), Some(0));
+    let shown_val: Value = serde_json::from_str(stdout_str(&shown).trim()).unwrap();
+    assert_eq!(shown_val["state"], "running");
+    assert_eq!(shown_val["attempts"], 8);
+
+    // The exactly-one-wins race does apply to a terminal transition: eight
+    // concurrent `land` calls on the running job, exactly one succeeds.
+    let outputs = run_concurrently(&journal, &["transition", "race-t", "land"], 8);
+    let wins = outputs
+        .iter()
+        .filter(|o| o.status.code() == Some(0))
+        .count();
+    let losses: Vec<&Output> = outputs
+        .iter()
+        .filter(|o| o.status.code() == Some(1))
+        .collect();
+    assert_eq!(wins, 1, "outputs: {outputs:?}");
+    assert_eq!(losses.len(), 7);
+    for loss in losses {
+        assert!(
+            stderr_str(loss).contains("cannot transition from state landed"),
+            "stderr: {}",
+            stderr_str(loss)
+        );
+    }
+
+    let shown = run_caij(&journal, &["show", "race-t", "--json"]);
+    assert_eq!(shown.status.code(), Some(0));
+    let shown_val: Value = serde_json::from_str(stdout_str(&shown).trim()).unwrap();
+    assert_eq!(shown_val["state"], "landed");
+    assert_eq!(shown_val["attempts"], 8);
+}

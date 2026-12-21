@@ -295,10 +295,12 @@ fn lock_exclusive(file: &std::fs::File) -> Result<()> {
     file.lock().context("cannot lock journal")
 }
 
-/// Append one full job snapshot as a JSON line to `path`, under an exclusive
-/// file lock beside the journal, fsynced before release. Never truncates.
-pub fn append(path: &Path, job: &Job) -> Result<()> {
-    job.validate()?;
+/// Run `f` under the exclusive journal lock for `path`.
+///
+/// Creates the parent directory and the lock file, takes the lock, runs `f`,
+/// and releases the lock by dropping the lock file. The lock is held
+/// continuously for the whole of `f`.
+fn with_journal_lock<R>(path: &Path, f: impl FnOnce() -> Result<R>) -> Result<R> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -313,6 +315,13 @@ pub fn append(path: &Path, job: &Job) -> Result<()> {
         .open(&lock_path)
         .with_context(|| format!("cannot open journal lock {}", lock_path.display()))?;
     lock_exclusive(&lock_file)?;
+    f()
+}
+
+/// Append one job snapshot line to `path` and fsync it; the caller must
+/// already hold the journal lock (see [`with_journal_lock`]).
+fn append_locked(path: &Path, job: &Job) -> Result<()> {
+    job.validate()?;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -326,6 +335,13 @@ pub fn append(path: &Path, job: &Job) -> Result<()> {
     Ok(())
 }
 
+/// Append one full job snapshot as a JSON line to `path`, under an exclusive
+/// file lock beside the journal, fsynced before release. Never truncates.
+pub fn append(path: &Path, job: &Job) -> Result<()> {
+    job.validate()?;
+    with_journal_lock(path, || append_locked(path, job))
+}
+
 /// Submit a fresh job: requires `Queued` with zero attempts, then appends it.
 pub fn submit(path: &Path, job: &Job) -> Result<()> {
     if job.state != JobState::Queued || job.attempts != 0 {
@@ -337,6 +353,54 @@ pub fn submit(path: &Path, job: &Job) -> Result<()> {
         );
     }
     append(path, job)
+}
+
+/// Submit a fresh job, checking the id for duplicates under the journal lock.
+///
+/// The duplicate check, the fresh-job precondition, and the append (fsynced
+/// before release) all happen inside one lock acquisition, so two concurrent
+/// submitters cannot both pass the duplicate check.
+pub fn submit_guarded(path: &Path, job: &Job) -> Result<()> {
+    job.validate()?;
+    with_journal_lock(path, || {
+        if load(path)?
+            .into_iter()
+            .any(|existing| existing.job_id == job.job_id)
+        {
+            bail!("job {} already exists", job.job_id);
+        }
+        if job.state != JobState::Queued || job.attempts != 0 {
+            bail!(
+                "job {} cannot be submitted in state {} with {} attempt(s)",
+                job.job_id,
+                job.state.as_str(),
+                job.attempts
+            );
+        }
+        append_locked(path, job)
+    })
+}
+
+/// Load the one job `job_id`, apply `f` to it, and append the result, all
+/// under one journal lock acquisition (fsynced before release).
+///
+/// Bails `unknown job <id>` when the id is absent. Returns the updated job.
+pub fn transition_guarded(
+    path: &Path,
+    job_id: &str,
+    f: impl FnOnce(&mut Job) -> Result<()>,
+) -> Result<Job> {
+    check_id("job_id", job_id)?;
+    with_journal_lock(path, || {
+        let mut job = load(path)?
+            .into_iter()
+            .find(|existing| existing.job_id == job_id)
+            .with_context(|| format!("unknown job {job_id}"))?;
+        f(&mut job)?;
+        job.validate()?;
+        append_locked(path, &job)?;
+        Ok(job)
+    })
 }
 
 /// Load every job from `path`, folding snapshots by job id (last line wins).
@@ -557,6 +621,39 @@ mod tests {
         let all = load(&path).unwrap();
         let ids: Vec<&str> = all.iter().map(|j| j.job_id.as_str()).collect();
         assert_eq!(ids, vec!["job-b", "job-c", "job-a"]);
+    }
+
+    #[test]
+    fn guarded_duplicate_and_unknown_do_not_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.jsonl");
+        let job = sample("job-1", 100);
+        submit_guarded(&path, &job).unwrap();
+        let lines_before = std::fs::read_to_string(&path).unwrap().lines().count();
+        assert_eq!(lines_before, 1);
+
+        let dup = submit_guarded(&path, &job).unwrap_err();
+        assert!(dup.to_string().contains("already exists"), "{dup}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().lines().count(),
+            lines_before
+        );
+
+        let unknown =
+            transition_guarded(&path, "job-missing", |job| job.start_attempt(110)).unwrap_err();
+        assert!(unknown.to_string().contains("unknown job"), "{unknown}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().lines().count(),
+            lines_before
+        );
+
+        let updated = transition_guarded(&path, "job-1", |job| job.start_attempt(110)).unwrap();
+        assert_eq!(updated.state, JobState::Running);
+        assert_eq!(updated.attempts, 1);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().lines().count(),
+            lines_before + 1
+        );
     }
 
     #[test]

@@ -133,10 +133,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if let Some(order_id) = bind {
                 job.bind_order(&order_id)?;
             }
-            if caij::load_one(&cli.journal, &job.job_id)?.is_some() {
-                bail!("job {} already exists", job.job_id);
-            }
-            caij::submit(&cli.journal, &job)?;
+            caij::submit_guarded(&cli.journal, &job)?;
             if json {
                 println!("{}", serde_json::to_string(&job)?);
             } else {
@@ -230,18 +227,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 eprintln!("error: --error-kind is only allowed when action is fail");
                 return Ok(ExitCode::from(2));
             }
-            let Some(mut job) = caij::load_one(&cli.journal, &job_id)? else {
-                bail!("unknown job {job_id}");
-            };
             let now = caij::now_secs();
-            match action {
-                TransitionAction::Start => job.start_attempt(now)?,
-                TransitionAction::Land => job.land(now)?,
-                TransitionAction::Fix => job.fix(now)?,
-                TransitionAction::Fail => job.fail(error_kind.as_deref().unwrap_or(""), now)?,
-                TransitionAction::Cancel => job.cancel(now)?,
-            }
-            caij::append(&cli.journal, &job)?;
+            let fail_kind = error_kind.clone();
+            let job = caij::transition_guarded(&cli.journal, &job_id, |job| {
+                match action {
+                    TransitionAction::Start => job.start_attempt(now)?,
+                    TransitionAction::Land => job.land(now)?,
+                    TransitionAction::Fix => job.fix(now)?,
+                    TransitionAction::Fail => job.fail(fail_kind.as_deref().unwrap_or(""), now)?,
+                    TransitionAction::Cancel => job.cancel(now)?,
+                }
+                Ok(())
+            })?;
             if json {
                 println!("{}", serde_json::to_string(&job)?);
             } else {
