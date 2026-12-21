@@ -227,14 +227,13 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 eprintln!("error: --error-kind is only allowed when action is fail");
                 return Ok(ExitCode::from(2));
             }
-            let now = caij::now_secs();
-            let fail_kind = error_kind.clone();
             let job = caij::transition_guarded(&cli.journal, &job_id, |job| {
+                let now = caij::now_secs();
                 match action {
                     TransitionAction::Start => job.start_attempt(now)?,
                     TransitionAction::Land => job.land(now)?,
                     TransitionAction::Fix => job.fix(now)?,
-                    TransitionAction::Fail => job.fail(fail_kind.as_deref().unwrap_or(""), now)?,
+                    TransitionAction::Fail => job.fail(error_kind.as_deref().unwrap_or(""), now)?,
                     TransitionAction::Cancel => job.cancel(now)?,
                 }
                 Ok(())

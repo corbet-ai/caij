@@ -685,4 +685,54 @@ mod tests {
         assert!(jobs.iter().all(|j| j.state == JobState::Running));
         assert!(jobs.iter().all(|j| j.attempts == 24));
     }
+
+    #[test]
+    fn transition_guarded_stamps_inside_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.jsonl");
+        let job = sample("job-1", 100);
+        submit_guarded(&path, &job).unwrap();
+
+        // The test itself holds the journal lock, exactly as a concurrent
+        // writer would, so the transition cannot proceed until it is released.
+        let lock_path = journal_lock_path(&path);
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock_exclusive(&lock_file).unwrap();
+
+        let spawned_at = now_secs();
+        let thread_path = path.clone();
+        let handle = std::thread::spawn(move || {
+            // Mirrors the CLI order: the clock is read inside the closure, so
+            // the stamp is taken only once transition_guarded holds the lock.
+            transition_guarded(&thread_path, "job-1", |job| job.start_attempt(now_secs())).unwrap()
+        });
+
+        // Hold the lock until the wall clock has moved past the second the
+        // thread was spawned in, so a stamp taken before the lock (at spawn)
+        // is strictly older than one taken after it. Bounded: give up after
+        // three seconds and let the assertion below decide.
+        for _ in 0..150 {
+            if now_secs() > spawned_at {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let before_release = now_secs();
+        drop(lock_file);
+        let updated = handle.join().unwrap();
+
+        // Stamped after the lock was acquired, not before it.
+        let stamp = updated.updated_at.expect("transition stamps updated_at");
+        assert!(
+            stamp >= before_release,
+            "stamp {stamp} predates lock release {before_release}"
+        );
+        assert_eq!(updated.state, JobState::Running);
+        assert_eq!(updated.attempts, 1);
+    }
 }
