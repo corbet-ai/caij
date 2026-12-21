@@ -21,7 +21,11 @@ never writes usage lines; it only records the job above those steps.
 
 The library provides `submit`, `transition`, and `load` / `load_one` over an
 append-only JSONL journal (one full job snapshot per line, folded by job id,
-last line wins).
+last line wins). It is written and read through `cfrgl::journal` of the library
+letter `cidl`: writers take turns through `<journal>.lock`, readers share it, an
+append that fails leaves the journal as it was, and a last line that a writer
+never finished is left out by readers and moved to `<journal>.torn` by the next
+writer, both warning on standard error. A damaged whole line is an error.
 
 ## CLI
 

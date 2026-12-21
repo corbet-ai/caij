@@ -3,16 +3,18 @@
 //! A job survives the process that submitted it. It is stored as a full
 //! snapshot in an append-only JSONL journal (one line per append, folded by
 //! job id with the last line winning on load), so a caller can submit work,
-//! poll its state later, and see the attempt count so far. Slots, waiting,
+//! poll its state later, and see the attempt count so far. The journal is
+//! written and read through `cfrgl::journal` as state (see there for what
+//! holds when a writer dies or two write at once). Slots, waiting,
 //! per-attempt run records, and verdicts belong to sibling letters; this crate
 //! only records the job above them and never interprets order fields beyond
 //! copying them verbatim from the submission.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use cfrgl::journal::{Contents, Journal, Locked};
 use serde::{Deserialize, Serialize};
 
 /// Lifecycle of one job. `landed`, `fixed`, `failed`, `cancelled` are terminal.
@@ -276,70 +278,23 @@ pub fn now_secs() -> u64 {
         .as_secs()
 }
 
-/// Lock file serializing concurrent journal appends (writers never interleave a line).
-fn journal_lock_path(path: &Path) -> std::path::PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "jobs.jsonl".to_string());
-    name.push_str(".lock");
-    path.with_file_name(name)
+/// The jobs journal at `path`.
+fn journal(path: &Path) -> Journal {
+    Journal::state(path)
 }
 
-/// Lock `file` exclusively; the lock is released by the kernel on drop/close.
-///
-/// Uses the standard library file lock, which is `flock(LOCK_EX)` on Unix;
-/// this keeps the crate free of `unsafe` code as `unsafe_code = "forbid"`
-/// requires.
-fn lock_exclusive(file: &std::fs::File) -> Result<()> {
-    file.lock().context("cannot lock journal")
-}
-
-/// Run `f` under the exclusive journal lock for `path`.
-///
-/// Creates the parent directory and the lock file, takes the lock, runs `f`,
-/// and releases the lock by dropping the lock file. The lock is held
-/// continuously for the whole of `f`.
-fn with_journal_lock<R>(path: &Path, f: impl FnOnce() -> Result<R>) -> Result<R> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
-    let lock_path = journal_lock_path(path);
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("cannot open journal lock {}", lock_path.display()))?;
-    lock_exclusive(&lock_file)?;
-    f()
-}
-
-/// Append one job snapshot line to `path` and fsync it; the caller must
-/// already hold the journal lock (see [`with_journal_lock`]).
-fn append_locked(path: &Path, job: &Job) -> Result<()> {
+/// Append one job snapshot line within the writers' turn.
+fn append_locked(turn: &mut Locked<'_>, job: &Job) -> Result<()> {
     job.validate()?;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("cannot open {}", path.display()))?;
-    let mut line = serde_json::to_string(job)?;
-    line.push('\n');
-    f.write_all(line.as_bytes())?;
-    f.sync_all()
-        .with_context(|| format!("cannot sync {}", path.display()))?;
+    turn.append(serde_json::to_string(job)?)?;
     Ok(())
 }
 
-/// Append one full job snapshot as a JSON line to `path`, under an exclusive
-/// file lock beside the journal, fsynced before release. Never truncates.
+/// Append one full job snapshot as a JSON line to `path`, under the journal's
+/// lock, fsynced before release. Never rewrites an earlier record.
 pub fn append(path: &Path, job: &Job) -> Result<()> {
     job.validate()?;
-    with_journal_lock(path, || append_locked(path, job))
+    append_locked(&mut journal(path).lock()?, job)
 }
 
 /// Submit a fresh job: requires `Queued` with zero attempts, then appends it.
@@ -362,45 +317,46 @@ pub fn submit(path: &Path, job: &Job) -> Result<()> {
 /// submitters cannot both pass the duplicate check.
 pub fn submit_guarded(path: &Path, job: &Job) -> Result<()> {
     job.validate()?;
-    with_journal_lock(path, || {
-        if load(path)?
-            .into_iter()
-            .any(|existing| existing.job_id == job.job_id)
-        {
-            bail!("job {} already exists", job.job_id);
-        }
-        if job.state != JobState::Queued || job.attempts != 0 {
-            bail!(
-                "job {} cannot be submitted in state {} with {} attempt(s)",
-                job.job_id,
-                job.state.as_str(),
-                job.attempts
-            );
-        }
-        append_locked(path, job)
-    })
+    let journal = journal(path);
+    let mut turn = journal.lock()?;
+    if fold(path, turn.read(parse_job)?)?
+        .into_iter()
+        .any(|existing| existing.job_id == job.job_id)
+    {
+        bail!("job {} already exists", job.job_id);
+    }
+    if job.state != JobState::Queued || job.attempts != 0 {
+        bail!(
+            "job {} cannot be submitted in state {} with {} attempt(s)",
+            job.job_id,
+            job.state.as_str(),
+            job.attempts
+        );
+    }
+    append_locked(&mut turn, job)
 }
 
 /// Load the one job `job_id`, apply `f` to it, and append the result, all
 /// under one journal lock acquisition (fsynced before release).
 ///
 /// Bails `unknown job <id>` when the id is absent. Returns the updated job.
+/// `f` must not read or write this journal: its lock is taken.
 pub fn transition_guarded(
     path: &Path,
     job_id: &str,
     f: impl FnOnce(&mut Job) -> Result<()>,
 ) -> Result<Job> {
     check_id("job_id", job_id)?;
-    with_journal_lock(path, || {
-        let mut job = load(path)?
-            .into_iter()
-            .find(|existing| existing.job_id == job_id)
-            .with_context(|| format!("unknown job {job_id}"))?;
-        f(&mut job)?;
-        job.validate()?;
-        append_locked(path, &job)?;
-        Ok(job)
-    })
+    let journal = journal(path);
+    let mut turn = journal.lock()?;
+    let mut job = fold(path, turn.read(parse_job)?)?
+        .into_iter()
+        .find(|existing| existing.job_id == job_id)
+        .with_context(|| format!("unknown job {job_id}"))?;
+    f(&mut job)?;
+    job.validate()?;
+    append_locked(&mut turn, &job)?;
+    Ok(job)
 }
 
 /// Bind `order_id` onto job `job_id` and append the updated snapshot, all
@@ -414,41 +370,36 @@ pub fn transition_guarded(
 /// persisted round-trip returning the bound job.
 pub fn bind_guarded(path: &Path, job_id: &str, order_id: &str) -> Result<Job> {
     check_id("job_id", job_id)?;
-    with_journal_lock(path, || {
-        let mut job = load(path)?
-            .into_iter()
-            .find(|existing| existing.job_id == job_id)
-            .with_context(|| format!("unknown job {job_id}"))?;
-        job.bind_order(order_id)?;
-        job.validate()?;
-        append_locked(path, &job)?;
-        Ok(job)
-    })
+    let journal = journal(path);
+    let mut turn = journal.lock()?;
+    let mut job = fold(path, turn.read(parse_job)?)?
+        .into_iter()
+        .find(|existing| existing.job_id == job_id)
+        .with_context(|| format!("unknown job {job_id}"))?;
+    job.bind_order(order_id)?;
+    job.validate()?;
+    append_locked(&mut turn, &job)?;
+    Ok(job)
 }
 
-/// Load every job from `path`, folding snapshots by job id (last line wins).
-///
-/// Every line is validated; a malformed line errors with `path:line` context.
-/// A missing file yields an empty vec. Results are sorted by
-/// `(submitted_at, job_id)`.
-pub fn load(path: &Path) -> Result<Vec<Job>> {
-    if !path.exists() {
-        return Ok(Vec::new());
+/// One journal line as a job.
+fn parse_job(line: &[u8]) -> Result<Job> {
+    let job: Job = serde_json::from_slice(line).context("malformed JSON line")?;
+    job.validate().context("invalid job record")?;
+    Ok(job)
+}
+
+/// The jobs of the journal at `path`: snapshots folded by job id (last line
+/// wins), sorted by `(submitted_at, job_id)`. A damaged line is an error.
+fn fold(path: &Path, contents: Contents<Job>) -> Result<Vec<Job>> {
+    if let Some(damaged) = contents.damaged.first() {
+        bail!("{}:{}: {}", path.display(), damaged.line, damaged.reason);
     }
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let mut by_id: BTreeMap<String, Job> = BTreeMap::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let job: Job = serde_json::from_str(trimmed)
-            .with_context(|| format!("{}:{}: malformed JSON line", path.display(), idx + 1))?;
-        job.validate()
-            .with_context(|| format!("{}:{}: invalid job record", path.display(), idx + 1))?;
-        by_id.insert(job.job_id.clone(), job);
-    }
+    let by_id: BTreeMap<String, Job> = contents
+        .records
+        .into_iter()
+        .map(|job| (job.job_id.clone(), job))
+        .collect();
     let mut jobs: Vec<Job> = by_id.into_values().collect();
     jobs.sort_by(|a, b| {
         a.submitted_at
@@ -456,6 +407,15 @@ pub fn load(path: &Path) -> Result<Vec<Job>> {
             .then_with(|| a.job_id.cmp(&b.job_id))
     });
     Ok(jobs)
+}
+
+/// Load every job from `path`, folding snapshots by job id (last line wins).
+///
+/// Every whole line is validated; a malformed one errors with `path:line`
+/// context. An unfinished last line is left out with a warning. A missing file
+/// yields an empty vec. Results are sorted by `(submitted_at, job_id)`.
+pub fn load(path: &Path) -> Result<Vec<Job>> {
+    fold(path, journal(path).read(parse_job)?)
 }
 
 /// Load the one job with `job_id` from `path` (`None` when absent).
@@ -470,6 +430,20 @@ pub fn list_by_state(path: &Path, state: JobState) -> Result<Vec<Job>> {
         .into_iter()
         .filter(|job| job.state == state)
         .collect())
+}
+
+/// What a test holds to stand in for another writer: the lock file that
+/// `cfrgl::journal` takes turns through.
+#[cfg(test)]
+fn journal_lock_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    name.into()
+}
+
+#[cfg(test)]
+fn lock_exclusive(file: &std::fs::File) -> Result<()> {
+    file.lock().context("cannot lock journal")
 }
 
 #[cfg(test)]
