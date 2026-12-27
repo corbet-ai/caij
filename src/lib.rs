@@ -708,7 +708,20 @@ mod tests {
         let handle = std::thread::spawn(move || {
             // Mirrors the CLI order: the clock is read inside the closure, so
             // the stamp is taken only once transition_guarded holds the lock.
-            transition_guarded(&thread_path, "job-1", |job| job.start_attempt(now_secs())).unwrap()
+            transition_guarded(&thread_path, "job-1", |job| {
+                let probe = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(journal_lock_path(&thread_path))
+                    .unwrap();
+                assert!(
+                    matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+                    "closure ran without holding the journal lock"
+                );
+                job.start_attempt(now_secs())
+            })
+            .unwrap()
         });
 
         // Hold the lock until the wall clock has moved past the second the

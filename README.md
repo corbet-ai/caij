@@ -8,7 +8,7 @@ Letter `j` (Jobs) of `corbet-ai/cai`.
 
 A job is one durable record of requested work: it wraps one order submission
 and is polled by its submitter through its lifecycle
-`queued -> running -> landed | fixed | failed | cancelled`. The submitter
+`queued -> running -> landed | fixed | failed | cancelled`. The job
 keeps the order it was submitted with, the attempt count so far, and the
 structured failure kind when it failed.
 
@@ -42,7 +42,7 @@ caij --journal jobs.jsonl transition job-1 start
 caij --journal jobs.jsonl bind job-1 order-42
 ```
 
-Binding an order id with `bind` is allowed only while a job is `queued` or `running`; submitting still runs nothing.
+Binding an order id with `bind` is allowed only while a job is `queued` or `running`; submitting still runs nothing. Failing a job (`transition <id> fail`) requires `--error-kind <KIND>`.
 
 | Exit code | Meaning |
 | --- | --- |

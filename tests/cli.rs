@@ -1,7 +1,7 @@
 //! Integration tests for the `caij` CLI binary.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
@@ -107,13 +107,28 @@ fn list_handles_missing_and_state_filtering() {
     assert!(lines[0].starts_with("job-1  "));
     assert!(lines[1].starts_with("job-2  "));
 
+    let land = run_caij(&journal, &["transition", "job-2", "land"]);
+    assert_eq!(land.status.code(), Some(0));
+
     let queued = run_caij(&journal, &["list", "--state", "queued"]);
     assert_eq!(queued.status.code(), Some(0));
-    assert_eq!(stdout_str(&queued).lines().count(), 2);
+    let queued_out = stdout_str(&queued);
+    let queued_lines: Vec<&str> = queued_out.lines().collect();
+    assert_eq!(queued_lines.len(), 1, "{queued_out}");
+    assert!(queued_lines[0].starts_with("job-1  "), "{queued_out}");
+    assert!(!queued_out.contains("job-2"), "{queued_out}");
 
     let landed = run_caij(&journal, &["list", "--state", "landed"]);
     assert_eq!(landed.status.code(), Some(0));
-    assert_eq!(stdout_str(&landed), "");
+    let landed_out = stdout_str(&landed);
+    let landed_lines: Vec<&str> = landed_out.lines().collect();
+    assert_eq!(landed_lines.len(), 1, "{landed_out}");
+    assert!(landed_lines[0].starts_with("job-2  "), "{landed_out}");
+    assert!(!landed_out.contains("job-1"), "{landed_out}");
+
+    let failed = run_caij(&journal, &["list", "--state", "failed"]);
+    assert_eq!(failed.status.code(), Some(0));
+    assert_eq!(stdout_str(&failed), "");
 
     let bad = run_caij(&journal, &["list", "--state", "invalid"]);
     assert_eq!(bad.status.code(), Some(2));
@@ -460,4 +475,59 @@ fn bind_unknown_and_terminal_fail() {
     let shown = run_caij(&journal, &["show", "job-1"]);
     assert_eq!(shown.status.code(), Some(0));
     assert!(stdout_str(&shown).contains("order_id=job-1"));
+}
+
+#[test]
+fn transition_cli_stamps_inside_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("jobs.jsonl");
+
+    let sub = run_caij(
+        &journal,
+        &["submit", "--id", "job-lock", "--kind", "generate"],
+    );
+    assert_eq!(sub.status.code(), Some(0), "stderr: {}", stderr_str(&sub));
+
+    let lock_path = dir.path().join("jobs.jsonl.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let spawned_at = caij::now_secs();
+    let mut child = Command::new(BIN)
+        .arg("--journal")
+        .arg(&journal)
+        .args(["transition", "job-lock", "start", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    for _ in 0..200 {
+        if caij::now_secs() >= spawned_at + 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "transition did not wait for the journal lock"
+    );
+    let before_release = caij::now_secs();
+    drop(lock_file);
+
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_str(&out));
+    let val: Value = serde_json::from_str(stdout_str(&out).trim()).unwrap();
+    let stamp = val["updated_at"].as_u64().expect("updated_at stamped");
+    assert!(
+        stamp >= before_release,
+        "stamp {stamp} predates lock release {before_release}"
+    );
+    assert_eq!(val["state"], "running");
+    assert_eq!(val["attempts"], 1);
 }
