@@ -1,4 +1,4 @@
-//! `caij` CLI: submit, list, show, and transition jobs over the journal.
+//! `caij` CLI: submit, list, show, transition, and bind jobs over the journal.
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 

@@ -156,7 +156,10 @@ impl Job {
             JobState::Queued | JobState::Running => {
                 let mut candidate = self.clone();
                 candidate.state = JobState::Running;
-                candidate.attempts += 1;
+                candidate.attempts = candidate
+                    .attempts
+                    .checked_add(1)
+                    .context("job attempts overflow")?;
                 candidate.updated_at = Some(now_secs);
                 candidate.validate()?;
                 *self = candidate;
@@ -230,6 +233,12 @@ impl Job {
         if self.attempts > 10_000 {
             bail!("job attempts must be at most 10000");
         }
+        if self.state == JobState::Failed && self.error_kind.is_empty() {
+            bail!("job error_kind must not be empty when state is failed");
+        }
+        if self.state != JobState::Failed && !self.error_kind.is_empty() {
+            bail!("job error_kind is only allowed when state is failed");
+        }
         if !self.error_kind.is_empty() {
             if self.error_kind.chars().count() > 64 {
                 bail!("job error_kind must be at most 64 chars");
@@ -297,17 +306,10 @@ pub fn append(path: &Path, job: &Job) -> Result<()> {
     append_locked(&mut journal(path).lock()?, job)
 }
 
-/// Submit a fresh job: requires `Queued` with zero attempts, then appends it.
+/// Submit a fresh job: rejects duplicate ids and requires `Queued` with zero
+/// attempts under the journal lock, then appends it.
 pub fn submit(path: &Path, job: &Job) -> Result<()> {
-    if job.state != JobState::Queued || job.attempts != 0 {
-        bail!(
-            "job {} cannot be submitted in state {} with {} attempt(s)",
-            job.job_id,
-            job.state.as_str(),
-            job.attempts
-        );
-    }
-    append(path, job)
+    submit_guarded(path, job)
 }
 
 /// Submit a fresh job, checking the id for duplicates under the journal lock.
@@ -777,5 +779,57 @@ mod tests {
             load_one(&path, "job-1").unwrap().unwrap().order_id,
             "order-42"
         );
+    }
+
+    #[test]
+    fn submit_rejects_duplicate_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.jsonl");
+        let mut job = sample("job-1", 100);
+        submit(&path, &job).unwrap();
+        job.start_attempt(110).unwrap();
+        job.land(120).unwrap();
+        append(&path, &job).unwrap();
+
+        let err = submit(&path, &sample("job-1", 200)).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+
+        let loaded = load_one(&path, "job-1").unwrap().unwrap();
+        assert_eq!(loaded.state, JobState::Landed);
+        assert_eq!(loaded.attempts, 1);
+    }
+
+    #[test]
+    fn error_kind_matches_failed_state() {
+        let mut job = sample("job-1", 100);
+        assert!(job.fail("", 110).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.jsonl");
+        std::fs::write(
+            &path,
+            "{\"job_id\":\"job-1\",\"state\":\"failed\",\"order_id\":\"job-1\",\
+             \"kind\":\"generate\",\"attempts\":1,\"submitted_at\":1,\"updated_at\":2}\n",
+        )
+        .unwrap();
+        assert!(load(&path).is_err(), "failed without error_kind");
+
+        std::fs::write(
+            &path,
+            "{\"job_id\":\"job-1\",\"state\":\"landed\",\"order_id\":\"job-1\",\
+             \"kind\":\"generate\",\"attempts\":1,\"submitted_at\":1,\"updated_at\":2,\
+             \"error_kind\":\"gate\"}\n",
+        )
+        .unwrap();
+        assert!(load(&path).is_err(), "landed with error_kind");
+    }
+
+    #[test]
+    fn start_attempt_rejects_attempts_overflow() {
+        let mut job = sample("job-1", 100);
+        job.state = JobState::Running;
+        job.attempts = u32::MAX;
+        assert!(job.start_attempt(110).is_err());
+        assert_eq!(job.attempts, u32::MAX);
     }
 }

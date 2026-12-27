@@ -19,7 +19,8 @@ never writes usage lines; it only records the job above those steps.
 
 ## Library
 
-The library provides `submit`, `transition`, and `load` / `load_one` over an
+The library provides `submit` / `submit_guarded`, `transition_guarded`,
+`bind_guarded`, and `load` / `load_one` over an
 append-only JSONL journal (one full job snapshot per line, folded by job id,
 last line wins). It is written and read through `cfrgl::journal` of the library
 letter `cidl`: writers take turns through `<journal>.lock`, readers share it, an
@@ -29,7 +30,7 @@ writer, both warning on standard error. A damaged whole line is an error.
 
 ## CLI
 
-The `caij` binary exposes four subcommands over `--journal <PATH>` (default
+The `caij` binary exposes five subcommands over `--journal <PATH>` (default
 `jobs.jsonl`). Submitting a job runs nothing; execution belongs to `cai run`,
 via the root crate once it depends on `caij`.
 
